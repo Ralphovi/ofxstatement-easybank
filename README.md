@@ -119,15 +119,16 @@ guessing, when:
   (blank pages may only follow, as the back side does);
 - the page footers (below `Seite N von M`) name no known issuer, or both;
 - the first page has no account number, two different ones, or one that
-  cannot be read in full (it is followed by the next column's text on the same
-  line);
+  cannot be read in full (ten digits, followed by the next column's text on
+  the same line);
 - the period is missing, cannot be read, is invalid, or ends before it starts;
 - an opening or closing balance is missing, cannot be read, is not in EUR, or
   the header and the overview disagree;
 - the overview's column headers, a transaction or a balance row lie above its
   first title (the title is missing);
 - the overview is missing, does not open with its opening row, has no
-  closing row, or a transaction or balance row follows the closing row, its opening row is not dated
+  closing row, or a row that looks booked (two dates, or a date and a signed
+  amount) or a balance row follows the closing row, its opening row is not dated
   the day before the period, or its closing row not the period's last day;
 - a line in the overview looks like a row (starts with a date, or ends with a
   signed amount) but cannot be read, its amount column is broken (the

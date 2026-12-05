@@ -659,6 +659,16 @@ def test_amount_column_with_a_break_is_refused(amount):
     _fails(pages, "could not be read")
 
 
+@pytest.mark.parametrize("number", ["00001", "00001234567"])
+def test_account_number_of_another_length(number):
+    pages = replace(
+        BARCLAYS_PAGES,
+        "Kontonummer: 0000123456 Neuer Saldo",
+        f"Kontonummer: {number} Neuer Saldo",
+    )
+    _fails(pages, "cannot read the account number")
+
+
 def test_account_number_broken_over_two_lines():
     pages = replace(
         BARCLAYS_PAGES,
@@ -710,6 +720,8 @@ def test_closing_row_without_opening_row():
     [
         "01.10.2031 02.10.2031 EXAMPLE SHOP BERLIN DEU Mastercard 13,37-",
         "Neuer Saldo am 21. Oktober 2031 1.181,40-",
+        "01.10.2031 02.10.2031 EXAMPLE SHOP BERLIN DEU Mastercard 13,37 -",
+        "01.10.2031 EXAMPLE SHOP BERLIN DEU 13,37+",
     ],
 )
 def test_rows_after_the_closing_row(after):

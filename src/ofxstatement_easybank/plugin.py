@@ -78,7 +78,9 @@ PERIOD_LABEL = "Abrechnungszeitraum"
 # The number is followed by the next column's text on the same line
 # ("… Neuer Saldo: …"), so a number split by a space or a line break is
 # refused instead of cut short.
-ACCOUNT_RE = re.compile(r"\bKontonummer:[ \t]*(\d+)(?=[ \t]+[^\d\s])")
+# The account number has ten digits; a shorter one is a number cut by a line
+# break and refused.
+ACCOUNT_RE = re.compile(r"\bKontonummer:[ \t]*(\d{10})(?=[ \t]+[^\d\s])")
 ACCOUNT_LABEL_RE = re.compile(r"\bKontonummer:")
 
 # Header balances: "Alter Saldo: EUR 1.234,56 -" (a trailing "-" is a debit,
@@ -100,6 +102,13 @@ TXN_RE = re.compile(
 # A line that starts with a date or ends with a signed amount looks like a
 # row; one that is not a TXN_RE row is refused rather than taken as a detail.
 ROW_LIKE_RE = re.compile(r"^\d{1,2}\.\d{1,2}\.|\d,\d+\s?[-+]$")
+
+# After the closing row only the instalment offer's rows may start with a
+# date ("dd.mm.yyyy text amount- dd.mm.yyyy"); two leading dates, or a leading
+# date with a trailing signed amount, is a booked row.
+AFTER_CLOSING_ROW_RE = re.compile(
+    r"^\d{1,2}\.\d{1,2}\.\d{2,4}\s+\d{1,2}\.\d{1,2}\.|^\d{1,2}\.\d{1,2}\..*\d,\d+\s?[-+]$"
+)
 
 # The card column at the end of a card transaction's description:
 # "Mastercard", "Mastercard A", "Visa B A".
@@ -479,7 +488,11 @@ class EasybankParser(StatementParser[str]):
                     # After the closing row only one-date rows (the instalment
                     # offer) may follow; a booked row or a second balance row
                     # means the overview did not end there.
-                    if TXN_RE.match(line) or TABLE_BALANCE_RE.match(line):
+                    if (
+                        TXN_RE.match(line)
+                        or TABLE_BALANCE_RE.match(line)
+                        or AFTER_CLOSING_ROW_RE.search(line)
+                    ):
                         raise ParseError(
                             0, f"a row after the overview's closing balance ({where})"
                         )
