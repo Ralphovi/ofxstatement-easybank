@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 from datetime import datetime
@@ -24,7 +25,13 @@ from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fixtures import BARCLAYS_PAGES, BAWAG_BARCLAYS_PAGES, EASYBANK_PAGES, LAYOUTS
+from fixtures import (
+    BARCLAYS_PAGES,
+    BAWAG_BARCLAYS_PAGES,
+    BAWAG_FOOTER,
+    EASYBANK_PAGES,
+    LAYOUTS,
+)
 from ofxstatement.exceptions import ParseError
 from ofxstatement.ofx import OfxWriter
 from ofxstatement.statement import CREDIT_CARD_ACCOUNT_TYPE, Statement
@@ -213,7 +220,7 @@ def test_balances_from_the_statement(layout, opening, closing):
 def test_statements_chain():
     # Each synthetic statement opens with the previous one's closing balance.
     stmts = [parse(pages) for pages in LAYOUTS.values()]
-    for before, after in zip(stmts, stmts[1:]):
+    for before, after in itertools.pairwise(stmts):
         assert after.start_balance == before.end_balance
 
 
@@ -318,21 +325,21 @@ def test_memo_format_version():
 def test_memo_format_is_pinned():
     stmt = parse(BARCLAYS_PAGES)
     assert [(sl.payee, sl.memo, sl.id) for sl in stmt.lines] == [
-        ("EXAMPLE SHOP BERLIN DEU", "Mastercard", "bee22c1f90d34019"),
+        ("EXAMPLE SHOP BERLIN DEU", "Mastercard", "fa20b5239d586859"),
         (
             "EXAMPLE AIRLINE 1234567 USA",
             "Mastercard | ORIGINAL UMSATZ USD 1.105,00 | WECHSELKURS 1 EUR = 1,0786 USD",
-            "496387c4c5fd8268",
+            "2d28aa39ca726bed",
         ),
-        ("EXAMPLE SHOP BERLIN DEU", "Mastercard", "dd60d9091baf4a71"),
-        ("EXAMPLE CAFE MUSTERSTADT DEU", "Mastercard A", "beba81d3d13890fe"),
-        ("EXAMPLE CAFE MUSTERSTADT DEU", "Mastercard A", "baaf35544e35ada4"),
+        ("EXAMPLE SHOP BERLIN DEU", "Mastercard", "f0d3f891bf384b1d"),
+        ("EXAMPLE CAFE MUSTERSTADT DEU", "Mastercard A", "01bd7d10dcfc9b4c"),
+        ("EXAMPLE CAFE MUSTERSTADT DEU", "Mastercard A", "0aa45fda1ae934b2"),
         (
             "Per Lastschrift dankend erhalten",
             "M000000000000001 | DE00ZZZ00000000001",
-            "8deaf6ee6a988ade",
+            "32d561230ff7b810",
         ),
-        ("Jahresbeitrag Kreditkarte", None, "68b24e0e74ec0a90"),
+        ("Jahresbeitrag Kreditkarte", None, "569870eb79da13ef"),
     ]
 
 
@@ -375,10 +382,17 @@ def test_unknown_issuer():
 
 
 def test_two_issuers():
-    pages = replace(
-        BARCLAYS_PAGES, "Reklamation", BAWAG_BARCLAYS_PAGES[0].splitlines()[-1]
-    )
+    pages = [*BARCLAYS_PAGES[:-1], BARCLAYS_PAGES[2] + "\n" + BAWAG_FOOTER, ""]
     _fails(pages, "more than one issuer")
+
+
+def test_issuer_is_read_from_the_footer_only():
+    # A known issuer's name in the overview does not stand in for the footer.
+    pages = [
+        p.replace("Barclays Bank Ireland PLC", "Example Bank") for p in BARCLAYS_PAGES
+    ]
+    pages = replace(pages, "EXAMPLE SHOP BERLIN", "BARCLAYS BANK IRELAND PLC BERLIN")
+    _fails(pages, "no known issuer")
 
 
 def test_missing_period():
@@ -428,11 +442,91 @@ def test_header_and_table_balance_disagree():
     _fails(pages, "closing balance in the header differs")
 
 
-def test_unreadable_balance_sign():
-    pages = replace(
-        BARCLAYS_PAGES, "Alter Saldo: EUR 250,00 -", "Alter Saldo: EUR 250,00 S"
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("Alter Saldo: EUR 250,00 -", "Alter Saldo: EUR 250,00 S"),
+        ("Alter Saldo: EUR 250,00 -", "Alter Saldo: EUR +250,00"),
+        ("Alter Saldo: EUR 250,00 -", "Alter Saldo: EUR +250,001"),
+        ("Neuer Saldo: EUR 1.181,40 -", "Neuer Saldo: EUR 1181,40 -"),
+    ],
+)
+def test_unreadable_header_balance(old, new):
+    # A label whose value cannot be read fails, even though the overview's
+    # balance row could stand in for a missing label.
+    _fails(
+        replace(BARCLAYS_PAGES, old, new),
+        "cannot read the '(Alter|Neuer) Saldo' balance",
     )
-    _fails(pages, "sign")
+
+
+def test_split_account_number():
+    pages = replace(
+        BARCLAYS_PAGES, "Kontonummer: 0000123456", "Kontonummer: 00001 23456"
+    )
+    _fails(pages, "cannot read the account number")
+
+
+def test_period_with_a_malformed_year():
+    pages = replace(
+        BARCLAYS_PAGES, "22.09.2031 - 21.10.2031", "22.09.2031 - 21.10.20310"
+    )
+    _fails(pages, "cannot read the statement period")
+
+
+def test_opening_date_is_not_the_day_before_the_period():
+    pages = replace(
+        BARCLAYS_PAGES,
+        "Alter Saldo vom 21. September 2031",
+        "Alter Saldo vom 1. September 2031",
+    )
+    _fails(pages, "opening balance's date")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "09.5.2032 10.10.2031 EXAMPLE SHOP DEU Mastercard 13,37-",
+        "EXAMPLE SHOP 10.10.2031 DEU Mastercard 13,37-",
+        "EXAMPLE SHOP DEU Mastercard 13,37 +",
+    ],
+)
+def test_row_shaped_detail_lines_are_refused(row):
+    # Inserted after a row, as a pair that would still add up if both were
+    # silently taken as details.
+    reversed_row = row.replace("13,37-", "13,37+").replace("13,37 +", "13,37 -")
+    pages = replace(
+        BARCLAYS_PAGES,
+        "M000000000000001\n",
+        f"M000000000000001\n{row}\n{reversed_row}\n",
+    )
+    _fails(pages, "could not be read")
+
+
+def test_detail_lines_continue_below_the_repeated_title():
+    pages = replace(BAWAG_BARCLAYS_PAGES, "ORIGINAL UMSATZ EUR 120,00\n", "")
+    pages = replace(
+        pages,
+        "datum Valutadatum\n05.01.2032",
+        "datum Valutadatum\nORIGINAL UMSATZ EUR 120,00\n05.01.2032",
+    )
+    assert parse(pages).lines[1].memo == "Visa B A | ORIGINAL UMSATZ EUR 120,00"
+
+
+def test_ids_do_not_depend_on_where_payee_and_memo_split():
+    pages = replace(
+        BARCLAYS_PAGES,
+        "15.10.2031 15.10.2031 Jahresbeitrag Kreditkarte 116,00-",
+        "15.10.2031 15.10.2031 A | B 58,00-\nC\n15.10.2031 15.10.2031 A 58,00-\nB | C",
+    )
+    first, second = parse(pages).lines[-2:]
+    assert (first.payee, first.memo, second.payee, second.memo) == (
+        "A | B",
+        "C",
+        "A",
+        "B | C",
+    )
+    assert first.id != second.id
 
 
 def test_foreign_currency_balance():
@@ -511,6 +605,16 @@ def test_sub_cent_amounts_are_refused(old, new):
 
 def test_no_text_layer():
     _fails(["", "", ""], "no text layer")
+
+
+def test_text_extraction_failure():
+    pdf = _mock_pdf(BARCLAYS_PAGES)
+    pdf.pages[1].extract_text.side_effect = ValueError("broken content stream")
+    with (
+        patch("ofxstatement_easybank.plugin.pdfplumber.open", return_value=pdf),
+        pytest.raises(ParseError, match="could not be extracted"),
+    ):
+        EasybankParser("statement.pdf").parse()
 
 
 def test_not_a_pdf(tmp_path):

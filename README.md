@@ -6,8 +6,11 @@ PDF ("Kontoauszug zu Ihrer … Kreditkarte") and writes an OFX credit card
 statement.
 
 ```
-ofxstatement convert -t easybank statement.pdf statement.ofx
+ofxstatement convert -t easybank --exact-amounts statement.pdf statement.ofx
 ```
+
+Set `SOURCE_DATE_EPOCH` (for example to `0`) for byte-identical output; see
+[Output](#output).
 
 ## Supported statements
 
@@ -47,8 +50,11 @@ A statement whose footer names neither issuer is refused.
 - **Amounts** are read as printed and must have exactly two decimals; nothing
   is rounded. Use `--exact-amounts` (or `exact_amounts = true`) so the writer
   never rounds either.
-- **Deterministic:** with `SOURCE_DATE_EPOCH` set, converting the same
-  statement twice gives byte-identical files.
+- **Deterministic:** everything the plugin produces depends only on the PDF.
+  The one varying field is the writer's `DTSERVER`, the conversion time:
+  ofxstatement ≥ 0.9.4 writes `SOURCE_DATE_EPOCH` instead when it is set, so
+  with it set converting the same statement twice gives byte-identical files.
+  A plugin cannot set `DTSERVER` itself.
 
 Foreign-currency purchases are booked in EUR; the original amount and the
 exchange rate (`ORIGINAL UMSATZ …`, `WECHSELKURS …`) are kept in the memo.
@@ -83,12 +89,13 @@ A line of the overview is its row (`Belegdatum Buchungsdatum Beschreibung
   row has one, then the detail lines (original amount, exchange rate, the
   mandate reference and creditor ID of a repayment), joined with ` | `. A row
   with neither has no `MEMO`.
-- `FITID`: the first 16 hex digits of the SHA-256 of the UTF-8 string
-  `<Belegdatum>|<Buchungsdatum>|<amount>|<payee>|<memo>`, dates in ISO form
-  (`2031-09-23`), the amount as a signed decimal (`-45.90`, `250.00`) and an
-  empty memo as an empty string. The n-th repetition (n ≥ 1) of an identical
-  line in the same statement appends `|<n>`, so identical purchases on the
-  same day keep distinct IDs.
+- `FITID`: the first 16 hex digits of the SHA-256 of the UTF-8 JSON array
+  `["<Belegdatum>","<Buchungsdatum>","<amount>","<payee>","<memo>"]`, written
+  compactly (`json.dumps(…, ensure_ascii=False, separators=(",", ":"))`):
+  dates in ISO form (`2031-09-23`), the amount as a signed decimal (`-45.90`,
+  `250.00`), a missing memo as `""`. The n-th repetition (n ≥ 1) of an
+  identical line in the same statement appends `n` as a sixth element, so
+  identical purchases on the same day keep distinct IDs.
 
 The card holder named in the overview's card sections is never read.
 
@@ -97,16 +104,19 @@ The card holder named in the overview's card sections is never read.
 The conversion stops with a `ParseError` naming the reason, instead of
 guessing, when:
 
-- the file is not a PDF, or has no text layer;
-- the footer names no known issuer, or both;
-- the first page has no account number, or two different ones;
-- the period is missing, invalid, or ends before it starts;
-- an opening or closing balance is missing, its sign cannot be read, it is not
-  in EUR, or the header and the overview disagree;
-- the overview is missing, has no closing row, or the closing row is not dated
-  the period's last day;
-- a row starting with a date cannot be read, or the overview holds text that
-  belongs to no row;
+- the file is not a PDF, its text cannot be extracted, or it has no text
+  layer;
+- the page footers (below `Seite N von M`) name no known issuer, or both;
+- the first page has no account number, two different ones, or one that
+  cannot be read in full;
+- the period is missing, cannot be read, is invalid, or ends before it starts;
+- an opening or closing balance is missing, cannot be read, is not in EUR, or
+  the header and the overview disagree;
+- the overview is missing or has no closing row, its opening row is not dated
+  the day before the period, or its closing row not the period's last day;
+- a line in the overview looks like a row (starts with a date, or ends with a
+  signed amount) but cannot be read, or the overview holds text that belongs
+  to no row;
 - an amount has other than two decimals (sub-cent values are refused, not
   rounded);
 - a line is booked outside the period;

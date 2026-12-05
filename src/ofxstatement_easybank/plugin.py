@@ -23,12 +23,13 @@ issuer in the sign-on ``<FI>``.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pdfplumber
@@ -69,17 +70,22 @@ _AMOUNT = r"\d{1,3}(?:\.\d{3})*,\d+"
 
 # "Abrechnungszeitraum: 22.12.2025 - 21.01.2026"
 PERIOD_RE = re.compile(
-    r"Abrechnungszeitraum:\s*(\d{2}\.\d{2}\.\d{4})\s*-\s*(\d{2}\.\d{2}\.\d{4})"
+    r"Abrechnungszeitraum:\s*(\d{2}\.\d{2}\.\d{4})\s*-\s*(\d{2}\.\d{2}\.\d{4})(?![\d.])"
 )
+PERIOD_LABEL = "Abrechnungszeitraum"
 
 # "Kontonummer: 1234567890", labelled "Barclays Kontonummer:" on older statements
-ACCOUNT_RE = re.compile(r"\bKontonummer:\s*(\d+)\b")
+# The number must be followed by text or the line end, so a number split by
+# a space is refused instead of cut short.
+ACCOUNT_RE = re.compile(
+    r"\bKontonummer:[ \t]*(\d+)(?=[ \t]+[^\d\s]|[ \t]*$)", re.MULTILINE
+)
+ACCOUNT_LABEL_RE = re.compile(r"\bKontonummer:")
 
 # Header balances: "Alter Saldo: EUR 1.234,56 -" (a trailing "-" is a debit,
-# i.e. an amount owed). The rest of the line must be empty or the sign alone.
-HEADER_BALANCE_RE = re.compile(
-    rf"\b(Alter|Neuer) Saldo:\s*([A-Z]{{3}})\s*({_AMOUNT})([^\n]*)$", re.MULTILINE
-)
+# i.e. an amount owed). Everything after the label must be the balance.
+HEADER_BALANCE_LABEL_RE = re.compile(r"\b(Alter|Neuer) Saldo:([^\n]*)$", re.MULTILINE)
+HEADER_BALANCE_VALUE_RE = re.compile(rf"\s*([A-Z]{{3}})\s*({_AMOUNT})(?:\s?(-))?\s*")
 
 # Table balances: "Alter Saldo vom 21. Dezember 2025 1.234,56-",
 # "Neuer Saldo am 21. Januar 2026 123,45-"
@@ -92,8 +98,9 @@ TXN_RE = re.compile(
     rf"^(\d{{2}}\.\d{{2}}\.\d{{4}}) (\d{{2}}\.\d{{2}}\.\d{{4}}) (.+) ({_AMOUNT})([-+])$"
 )
 
-# Any line that starts like a row; one that is not a TXN_RE row is refused.
-ROW_START_RE = re.compile(r"^\d{2}\.\d{2}\.\d{4}\b")
+# A line that starts with a date or ends with a signed amount looks like a
+# row; one that is not a TXN_RE row is refused rather than taken as a detail.
+ROW_LIKE_RE = re.compile(r"^\d{1,2}\.\d{1,2}\.|\d,\d+\s?[-+]$")
 
 # The card column at the end of a card transaction's description:
 # "Mastercard", "Mastercard A", "Visa B A".
@@ -173,15 +180,23 @@ def _trntype(payee: str, card: str | None, amount: Decimal) -> str:
     return "CREDIT" if amount > 0 else "DEBIT"
 
 
-def _make_id(line: StatementLine, occurrence: int) -> str:
-    """Stable 16-hex-char transaction ID (see README, memo format 1)."""
+def _id_fields(line: StatementLine) -> list[str]:
+    """The fields a transaction ID is derived from (see README, memo format 1)."""
     assert line.date is not None and line.date_user is not None
-    raw = (
-        f"{line.date_user.date().isoformat()}|{line.date.date().isoformat()}|"
-        f"{line.amount}|{line.payee}|{line.memo or ''}"
-    )
-    if occurrence:
-        raw += f"|{occurrence}"
+    return [
+        line.date_user.date().isoformat(),
+        line.date.date().isoformat(),
+        str(line.amount),
+        line.payee or "",
+        line.memo or "",
+    ]
+
+
+def _make_id(fields: list[str], occurrence: int) -> str:
+    """Stable 16-hex-char transaction ID: SHA-256 of the fields as a JSON array,
+    so no two different field lists hash the same input."""
+    values: list[str | int] = [*fields, occurrence] if occurrence else [*fields]
+    raw = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -239,9 +254,8 @@ class EasybankParser(StatementParser[str]):
         )
         pages = self._read_pages()
         header = pages[0]
-        everything = "\n".join(pages)
 
-        self.issuer = self._issuer(everything)
+        self.issuer = self._issuer(pages)
         account_id = self._account_id(header)
         start_date, end_date = self._period(header)
         start_balance, end_balance = self._header_balances(header)
@@ -249,6 +263,11 @@ class EasybankParser(StatementParser[str]):
 
         start_balance = self._reconcile_balance("opening", start_balance, table.opening)
         end_balance = self._reconcile_balance("closing", end_balance, table.closing)
+        if table.opening is not None and table.opening[0] != start_date - timedelta(1):
+            raise ParseError(
+                0,
+                "the opening balance's date is not the day before the statement period",
+            )
         if table.closing is not None and table.closing[0] != end_date:
             raise ParseError(
                 0,
@@ -267,15 +286,16 @@ class EasybankParser(StatementParser[str]):
         stmt.start_balance = start_balance
         stmt.end_balance = end_balance
 
-        seen: Counter[tuple] = Counter()
+        seen: Counter[str] = Counter()
         for row in table.rows:
             line = self._line(row)
             if not (start_date <= line.date <= end_date):  # type: ignore[operator]
                 raise ParseError(
                     0, "a transaction is booked outside the statement period"
                 )
-            key = (line.date_user, line.date, line.amount, line.payee, line.memo)
-            line.id = _make_id(line, seen[key])
+            fields = _id_fields(line)
+            key = json.dumps(fields)
+            line.id = _make_id(fields, seen[key])
             seen[key] += 1
             stmt.lines.append(line)
 
@@ -307,8 +327,13 @@ class EasybankParser(StatementParser[str]):
             pdf_cm = pdfplumber.open(self.fin)
         except Exception as exc:
             raise ParseError(0, f"{self.fin!r} could not be opened as a PDF") from exc
-        with pdf_cm as pdf:
-            pages = [page.extract_text() or "" for page in pdf.pages]
+        try:
+            with pdf_cm as pdf:
+                pages = [page.extract_text() or "" for page in pdf.pages]
+        except Exception as exc:
+            raise ParseError(
+                0, f"the text of {self.fin!r} could not be extracted"
+            ) from exc
         logger.info("PDF: %d page(s)", len(pages))
         if not any(text.strip() for text in pages):
             raise ParseError(
@@ -321,8 +346,16 @@ class EasybankParser(StatementParser[str]):
     # ── Header ─────────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _issuer(text: str) -> str:
-        compact = re.sub(r"\s+", "", text)
+    def _issuer(pages: list[str]) -> str:
+        """The issuer named in the page footers: the lines below "Seite N von M"."""
+        footers = []
+        for text in pages:
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                if PAGE_FOOTER_RE.match(line.strip()):
+                    footers.extend(lines[i + 1 :])
+                    break
+        compact = re.sub(r"\s+", "", "\n".join(footers))
         found = [name for marker, name in ISSUER_MARKERS.items() if marker in compact]
         if len(found) != 1:
             raise ParseError(
@@ -339,6 +372,8 @@ class EasybankParser(StatementParser[str]):
     @staticmethod
     def _account_id(header: str) -> str:
         numbers = set(ACCOUNT_RE.findall(header))
+        if len(ACCOUNT_LABEL_RE.findall(header)) != len(ACCOUNT_RE.findall(header)):
+            raise ParseError(0, "cannot read the account number (Kontonummer)")
         if not numbers:
             raise ParseError(0, "no account number (Kontonummer) on the first page")
         if len(numbers) > 1:
@@ -350,6 +385,10 @@ class EasybankParser(StatementParser[str]):
     @staticmethod
     def _period(header: str) -> tuple[datetime, datetime]:
         periods = set(PERIOD_RE.findall(header))
+        if header.count(PERIOD_LABEL) != len(PERIOD_RE.findall(header)):
+            raise ParseError(
+                0, "cannot read the statement period (Abrechnungszeitraum)"
+            )
         if not periods:
             raise ParseError(
                 0, "no statement period (Abrechnungszeitraum) on the first page"
@@ -364,17 +403,17 @@ class EasybankParser(StatementParser[str]):
     @staticmethod
     def _header_balances(header: str) -> tuple[Decimal | None, Decimal | None]:
         found: dict[str, set[Decimal]] = {"Alter": set(), "Neuer": set()}
-        for m in HEADER_BALANCE_RE.finditer(header):
-            label, currency, digits, rest = m.groups()
+        for m in HEADER_BALANCE_LABEL_RE.finditer(header):
+            label, rest = m.groups()
+            value = HEADER_BALANCE_VALUE_RE.fullmatch(rest)
+            if value is None:
+                raise ParseError(0, f"cannot read the '{label} Saldo' balance")
+            currency, digits, minus = value.groups()
             if currency != "EUR":
                 raise ParseError(
                     0, f"balance in {currency}; only EUR statements are supported"
                 )
-            if rest.strip() not in ("", "-"):
-                raise ParseError(
-                    0, f"cannot read the sign of the '{label} Saldo' balance"
-                )
-            found[label].add(_amount(digits, rest.strip() == "-"))
+            found[label].add(_amount(digits, minus == "-"))
         for label, values in found.items():
             if len(values) > 1:
                 raise ParseError(0, f"'{label} Saldo' appears with different amounts")
@@ -408,8 +447,9 @@ class EasybankParser(StatementParser[str]):
                 line = raw.strip()
                 where = f"page {page_no}, line {line_no}"
                 if line == TABLE_TITLE:
+                    # Repeated on every page of the overview; a row's details
+                    # may continue below it.
                     inside = True
-                    current = None
                     continue
                 if not inside or not line:
                     continue
@@ -442,7 +482,7 @@ class EasybankParser(StatementParser[str]):
                     current = _Row(user_date, book_date, description, digits, sign)
                     table.rows.append(current)
                     continue
-                if ROW_START_RE.match(line):
+                if ROW_LIKE_RE.search(line):
                     raise ParseError(
                         0, f"a transaction row could not be read ({where})"
                     )
