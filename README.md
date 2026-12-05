@@ -42,7 +42,9 @@ A statement whose footer names neither issuer is refused.
   Barclays to BAWAG (the account number did not change).
 - **Balances:** the opening (`Alter Saldo`) and closing (`Neuer Saldo`)
   balance as printed on the first page, checked against the overview's
-  `Alter Saldo vom` / `Neuer Saldo am` rows. A trailing `-` is an amount owed,
+  `Alter Saldo vom` / `Neuer Saldo am` rows. If one of the two places lacks a
+  balance (its label is absent, not unreadable), the other is used; the
+  overview's closing row is always required, as it ends the overview. A trailing `-` is an amount owed,
   so a balance owed and a purchase are negative, a repayment positive.
   `LEDGERBAL` carries the closing balance as of the period's last day.
 - **Period:** `DTSTART`/`DTEND` are the statement's `Abrechnungszeitraum`, not
@@ -84,13 +86,15 @@ A line of the overview is its row (`Belegdatum Buchungsdatum Beschreibung
 
 - `DTPOSTED`: the booking date (`Buchungs-/Valutadatum`); `DTUSER`: the
   receipt date (`Belegdatum`).
-- `NAME` (payee): the description, without the card column.
-- `MEMO`: the card column (`Mastercard`, `Mastercard A`, `Visa B A`, …) if the
-  row has one, then the detail lines (original amount, exchange rate, the
-  mandate reference and creditor ID of a repayment), joined with ` | `. A row
-  with neither has no `MEMO`.
+- `NAME` (payee): the description, without the card column, cut to the 32
+  characters OFX allows (trailing spaces removed).
+- `MEMO`, joined with ` | `: the whole description if `NAME` had to cut it;
+  the card column (`Mastercard`, `Mastercard A`, `Visa B A`, …) if the row has
+  one; then the detail lines (original amount, exchange rate, the mandate
+  reference and creditor ID of a repayment). A row with none of these has no
+  `MEMO`; a memo over OFX's 255 characters fails the conversion.
 - `FITID`: the first 16 hex digits of the SHA-256 of the UTF-8 JSON array
-  `["<Belegdatum>","<Buchungsdatum>","<amount>","<payee>","<memo>"]`, written
+  `["<Belegdatum>","<Buchungsdatum>","<amount>","<NAME>","<MEMO>"]`, written
   compactly (`json.dumps(…, ensure_ascii=False, separators=(",", ":"))`):
   dates in ISO form (`2031-09-23`), the amount as a signed decimal (`-45.90`,
   `250.00`), a missing memo as `""`. The n-th repetition (n ≥ 1) of an
@@ -106,17 +110,23 @@ guessing, when:
 
 - the file is not a PDF, its text cannot be extracted, or it has no text
   layer;
+- the pages with text are not numbered `Seite 1 von M` … `Seite M von M` in
+  order (a page is missing or unreadable), or a blank page lies between them
+  (blank pages may only follow, as the back side does);
 - the page footers (below `Seite N von M`) name no known issuer, or both;
 - the first page has no account number, two different ones, or one that
-  cannot be read in full;
+  cannot be read in full (it is followed by the next column's text on the same
+  line);
 - the period is missing, cannot be read, is invalid, or ends before it starts;
 - an opening or closing balance is missing, cannot be read, is not in EUR, or
   the header and the overview disagree;
 - the overview is missing or has no closing row, its opening row is not dated
   the day before the period, or its closing row not the period's last day;
 - a line in the overview looks like a row (starts with a date, or ends with a
-  signed amount) but cannot be read, or the overview holds text that belongs
-  to no row;
+  signed amount) but cannot be read, its amount column is broken (the
+  description would end in a digit or separator), or the overview holds text
+  that belongs to no row;
+- a transaction's memo would exceed 255 characters;
 - an amount has other than two decimals (sub-cent values are refused, not
   rounded);
 - a line is booked outside the period;

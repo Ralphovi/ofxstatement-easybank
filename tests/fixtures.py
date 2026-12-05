@@ -154,7 +154,7 @@ Abrechnungszeitraum: 22.04.2032 - 21.05.2032 Alter Saldo: EUR 75,25 -
 0,00 Kontonummer: 0000123456 Neuer Saldo: EUR 0,00
 IBAN: DE00 1111 2222 3333 4444 55 Kreditrahmen: EUR 5.000,00
 BIC: TESTDEHAXXX Example Verfügungsrahmen: EUR 5.000,00
-Seite 1 von 3
+Seite 1 von 2
 {BAWAG_FOOTER}""",
     f"""\
 Umsatzübersicht
@@ -166,7 +166,7 @@ M000000000000003
 DE00ZZZ00000000003
 Neuer Saldo am 21. Mai 2032 0,00
 Zinssätze
-Seite 2 von 3
+Seite 2 von 2
 {BAWAG_FOOTER}""",
     "",
 ]

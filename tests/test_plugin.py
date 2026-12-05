@@ -144,7 +144,7 @@ def test_dates_are_booking_date_and_receipt_date():
 def test_rows_continue_over_a_page_break():
     stmt = parse(BAWAG_BARCLAYS_PAGES)
     assert [sl.payee for sl in stmt.lines] == [
-        "EXAMPLE BOOKSTORE MUSTERSTADT DEU",
+        "EXAMPLE BOOKSTORE MUSTERSTADT DE",
         "EXAMPLE HOTEL 0000 AMSTERDAM NL",
         "EXAMPLE MARKET MUSTERSTADT DEU",
         "Gutschrift Manuelle Lastschrift",
@@ -226,7 +226,7 @@ def test_statements_chain():
 
 def test_table_balances_stand_in_for_missing_header_balances():
     pages = replace(BARCLAYS_PAGES, "Alter Saldo: EUR 250,00 -", "")
-    pages = replace(pages, "Neuer Saldo: EUR 1.181,40 -", "")
+    pages = replace(pages, "Neuer Saldo: EUR 1.181,40 -", "Kreditkarte")
     stmt = parse(pages)
     assert (stmt.start_balance, stmt.end_balance) == (
         Decimal("-250.00"),
@@ -301,6 +301,9 @@ def test_output_meets_the_profile(layout):
     assert len(fitids) == len(stmt.lines) == len(set(fitids))
     assert all(re.fullmatch(r"[0-9a-f]{16}", f) for f in fitids)
     assert "UNKNOWN" not in xml
+    # OFX 1.x field lengths.
+    assert all(len(n) <= 32 for n in re.findall(r"<NAME>([^<]*)<", xml))
+    assert all(len(m) <= 255 for m in re.findall(r"<MEMO>([^<]*)<", xml))
 
 
 def test_identical_lines_get_distinct_ids():
@@ -364,7 +367,9 @@ def test_missing_account_number():
 
 
 def test_two_account_numbers():
-    pages = replace(BARCLAYS_PAGES, "Kunden Nr: 0000000001", "Kontonummer: 0000654321")
+    pages = replace(
+        BARCLAYS_PAGES, "Kunden Nr: 0000000001", "Kontonummer: 0000654321 Kunde"
+    )
     _fails(pages, "more than one account number")
 
 
@@ -382,7 +387,7 @@ def test_unknown_issuer():
 
 
 def test_two_issuers():
-    pages = [*BARCLAYS_PAGES[:-1], BARCLAYS_PAGES[2] + "\n" + BAWAG_FOOTER, ""]
+    pages = [*BARCLAYS_PAGES[:2], BARCLAYS_PAGES[2] + "\n" + BAWAG_FOOTER, ""]
     _fails(pages, "more than one issuer")
 
 
@@ -605,6 +610,59 @@ def test_sub_cent_amounts_are_refused(old, new):
 
 def test_no_text_layer():
     _fails(["", "", ""], "no text layer")
+
+
+def test_long_description_is_cut_for_name_and_kept_in_memo():
+    line = parse(BAWAG_BARCLAYS_PAGES).lines[0]
+    assert line.payee == "EXAMPLE BOOKSTORE MUSTERSTADT DE"
+    assert line.memo == "EXAMPLE BOOKSTORE MUSTERSTADT DEU | Mastercard"
+
+
+def test_memo_longer_than_ofx_allows():
+    pages = replace(
+        BARCLAYS_PAGES, "M000000000000001\n", "M000000000000001\n" + "X" * 260 + "\n"
+    )
+    _fails(pages, "exceed the 255 characters")
+
+
+def test_missing_middle_page():
+    _fails([BARCLAYS_PAGES[0], BARCLAYS_PAGES[2], ""], "is not numbered")
+
+
+def test_blank_middle_page():
+    _fails([BARCLAYS_PAGES[0], "", *BARCLAYS_PAGES[2:]], "page without text")
+
+
+def test_page_without_number():
+    pages = replace(BARCLAYS_PAGES, "Seite 2 von 3", "")
+    _fails(pages, "page 2 is not numbered")
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ["1. 024,50-", "1 .024,50-", "1.0 24,50-", "024,50-"],
+)
+def test_amount_column_with_a_break_is_refused(amount):
+    pages = replace(
+        BARCLAYS_PAGES, "1234567 USA Mastercard 1.024,50-", f"1234567 USA {amount}"
+    )
+    _fails(pages, "could not be read")
+
+
+def test_account_number_broken_over_two_lines():
+    pages = replace(
+        BARCLAYS_PAGES,
+        "Kontonummer: 0000123456 Neuer Saldo",
+        "Kontonummer: 00001\n23456 Neuer Saldo",
+    )
+    _fails(pages, "cannot read the account number")
+
+
+def test_period_end_followed_by_junk():
+    pages = replace(
+        BARCLAYS_PAGES, "21.10.2031 Alter Saldo", "21.10.2031oops Alter Saldo"
+    )
+    _fails(pages, "cannot read the statement period")
 
 
 def test_text_extraction_failure():

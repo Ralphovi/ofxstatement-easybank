@@ -66,20 +66,19 @@ ISSUER_MARKERS = {
 
 # An amount as printed: German locale, thousands dots, any number of decimals
 # (anything but two is refused when read, never rounded).
-_AMOUNT = r"\d{1,3}(?:\.\d{3})*,\d+"
+_AMOUNT = r"(?:0|[1-9]\d{0,2}(?:\.\d{3})*),\d+"
 
 # "Abrechnungszeitraum: 22.12.2025 - 21.01.2026"
 PERIOD_RE = re.compile(
-    r"Abrechnungszeitraum:\s*(\d{2}\.\d{2}\.\d{4})\s*-\s*(\d{2}\.\d{2}\.\d{4})(?![\d.])"
+    r"Abrechnungszeitraum:\s*(\d{2}\.\d{2}\.\d{4})\s*-\s*(\d{2}\.\d{2}\.\d{4})(?=\s|$)"
 )
 PERIOD_LABEL = "Abrechnungszeitraum"
 
 # "Kontonummer: 1234567890", labelled "Barclays Kontonummer:" on older statements
-# The number must be followed by text or the line end, so a number split by
-# a space is refused instead of cut short.
-ACCOUNT_RE = re.compile(
-    r"\bKontonummer:[ \t]*(\d+)(?=[ \t]+[^\d\s]|[ \t]*$)", re.MULTILINE
-)
+# The number is followed by the next column's text on the same line
+# ("… Neuer Saldo: …"), so a number split by a space or a line break is
+# refused instead of cut short.
+ACCOUNT_RE = re.compile(r"\bKontonummer:[ \t]*(\d+)(?=[ \t]+[^\d\s])")
 ACCOUNT_LABEL_RE = re.compile(r"\bKontonummer:")
 
 # Header balances: "Alter Saldo: EUR 1.234,56 -" (a trailing "-" is a debit,
@@ -109,11 +108,16 @@ CARD_RE = re.compile(r"\s((?:Mastercard|Visa)(?: [A-Z])*)$")
 # Lines of the transaction overview that are layout, not transaction details.
 TABLE_TITLE = "Umsatzübersicht"
 COLUMN_HEADER_RE = re.compile(r"^(Beleg- Buchungs-/ Beschreibung|datum Valutadatum$)")
-PAGE_FOOTER_RE = re.compile(r"^Seite \d+ von \d+$")
+PAGE_NUMBER_RE = re.compile(r"^Seite (\d+) von (\d+)$")
+PAGE_FOOTER_RE = PAGE_NUMBER_RE
 # "Hauptkarte/n, <card holder>" and the like; the holder is never read.
 CARD_SECTION_RE = re.compile(r"^\S*karte/n,")
 # "Sonstige Umsätze"
 SUBSECTION_RE = re.compile(r"^\S+ Umsätze$")
+
+# OFX 1.x field lengths: NAME is A-32, MEMO A-255.
+NAME_MAX = 32
+MEMO_MAX = 255
 
 GERMAN_MONTHS = {
     "januar": 1,
@@ -198,6 +202,27 @@ def _make_id(fields: list[str], occurrence: int) -> str:
     values: list[str | int] = [*fields, occurrence] if occurrence else [*fields]
     raw = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _check_page_numbers(pages: list[str]) -> None:
+    """Every page with text carries "Seite N von M", numbered 1 to M in order;
+    only blank pages (a back side) may follow. A page that is missing or has
+    lost its text would otherwise drop its transactions unnoticed."""
+    texts = [text for text in pages if text.strip()]
+    if any(not text.strip() for text in pages[: len(texts)]):
+        raise ParseError(0, "a page without text lies between pages with text")
+    for number, text in enumerate(texts, 1):
+        marks = [
+            m.groups()
+            for m in (PAGE_NUMBER_RE.match(line.strip()) for line in text.splitlines())
+            if m
+        ]
+        if marks != [(str(number), str(len(texts)))]:
+            raise ParseError(
+                0,
+                f"page {number} is not numbered 'Seite {number} von {len(texts)}': "
+                "a page is missing or unreadable",
+            )
 
 
 @dataclass
@@ -341,6 +366,7 @@ class EasybankParser(StatementParser[str]):
                 f"{self.fin!r} has no text layer (a scanned image?); "
                 "only the statement PDF as issued can be read",
             )
+        _check_page_numbers(pages)
         return pages
 
     # ── Header ─────────────────────────────────────────────────────────────────
@@ -505,11 +531,26 @@ class EasybankParser(StatementParser[str]):
         card_match = CARD_RE.search(description)
         card = card_match.group(1) if card_match else None
         payee = description[: card_match.start()].strip() if card_match else description
+        if re.search(r"[\d.,]$", payee):
+            # "… 1. 024,50-": a space inside the amount column would leave part
+            # of the amount in the description and read the rest as the amount.
+            raise ParseError(0, "a transaction row's amount column could not be read")
         amount = _amount(row.digits, row.sign == "-")
-        memo = " | ".join(([card] if card else []) + row.details) or None
+        # NAME holds at most 32 characters; a longer description is cut there
+        # and kept whole as the memo's first part.
+        name = payee[:NAME_MAX].rstrip()
+        parts = (
+            ([payee] if name != payee else []) + ([card] if card else []) + row.details
+        )
+        memo = " | ".join(parts) or None
+        if memo is not None and len(memo) > MEMO_MAX:
+            raise ParseError(
+                0,
+                f"a transaction's details exceed the {MEMO_MAX} characters of an OFX memo",
+            )
 
         line = StatementLine(date=_date(row.book_date), memo=memo, amount=amount)
         line.date_user = _date(row.user_date)
-        line.payee = payee
+        line.payee = name
         line.trntype = _trntype(payee, card, amount)
         return line
