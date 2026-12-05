@@ -65,8 +65,8 @@ exchange rate (`ORIGINAL UMSATZ …`, `WECHSELKURS …`) are kept in the memo.
 
 | Line                                                                        | `TRNTYPE` |
 |-----------------------------------------------------------------------------|-----------|
-| Card purchase (a card column, debited)                                      | `POS`     |
-| Card refund (a card column, credited)                                       | `CREDIT`  |
+| Card purchase (a card section row, debited)                                 | `POS`     |
+| Card refund (a card section row, credited)                                  | `CREDIT`  |
 | Repayment by direct debit (`Per Lastschrift …`, `… Lastschrift`, credited)  | `PAYMENT` |
 | Fees (`…jahresbeitrag…`, `…entgelt…`, `…gebühr…`)                           | `FEE`     |
 | Interest (`…zins…`)                                                         | `INT`     |
@@ -86,6 +86,10 @@ A line of the overview is its row (`Belegdatum Buchungsdatum Beschreibung
 
 - `DTPOSTED`: the booking date (`Buchungs-/Valutadatum`); `DTUSER`: the
   receipt date (`Belegdatum`).
+- The card column exists only in the overview's card sections
+  (`Hauptkarte/n, …`), where every row must have one; outside them (repayments,
+  fees, `Sonstige Umsätze`) a trailing `Visa` or `Mastercard` is part of the
+  description.
 - `NAME` (payee): the description, without the card column, cut to the 32
   characters OFX allows (trailing spaces removed).
 - `MEMO`, joined with ` | `: the whole description if `NAME` had to cut it;
@@ -126,6 +130,7 @@ guessing, when:
   signed amount) but cannot be read, its amount column is broken (the
   description would end in a digit or separator), or the overview holds text
   that belongs to no row;
+- a row in a card section has no card column;
 - a transaction's memo would exceed 255 characters;
 - an amount has other than two decimals (sub-cent values are refused, not
   rounded);

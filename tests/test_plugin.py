@@ -643,8 +643,14 @@ def test_page_without_number():
     ["1. 024,50-", "1 .024,50-", "1.0 24,50-", "024,50-"],
 )
 def test_amount_column_with_a_break_is_refused(amount):
+    # In a card section, where the break also loses the card column.
     pages = replace(
         BARCLAYS_PAGES, "1234567 USA Mastercard 1.024,50-", f"1234567 USA {amount}"
+    )
+    _fails(pages, "could not be read|no card column")
+    # Outside one: the description would end in the amount's start.
+    pages = replace(
+        BARCLAYS_PAGES, "Jahresbeitrag Kreditkarte 116,00-", f"Jahresbeitrag {amount}"
     )
     _fails(pages, "could not be read")
 
@@ -663,6 +669,21 @@ def test_period_end_followed_by_junk():
         BARCLAYS_PAGES, "21.10.2031 Alter Saldo", "21.10.2031oops Alter Saldo"
     )
     _fails(pages, "cannot read the statement period")
+
+
+def test_card_column_is_read_only_in_card_sections():
+    pages = replace(
+        BARCLAYS_PAGES,
+        "Jahresbeitrag Kreditkarte 116,00-",
+        "Jahresbeitrag Visa 116,00-",
+    )
+    fee = parse(pages).lines[-1]
+    assert (fee.trntype, fee.payee, fee.memo) == ("FEE", "Jahresbeitrag Visa", None)
+
+
+def test_card_section_row_without_card_column():
+    pages = replace(BARCLAYS_PAGES, "BERLIN DEU Mastercard 45,90-", "BERLIN DEU 45,90-")
+    _fails(pages, "no card column")
 
 
 def test_text_extraction_failure():

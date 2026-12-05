@@ -234,6 +234,8 @@ class _Row:
     description: str
     digits: str
     sign: str
+    # In a card section ("Hauptkarte/n, …"), where every row has a card column.
+    card_section: bool = False
     details: list[str] = field(default_factory=list)
 
 
@@ -467,6 +469,7 @@ class EasybankParser(StatementParser[str]):
         """Read the transaction overview: from its title to "Neuer Saldo am"."""
         table = _Table()
         inside = False
+        card_section = False
         current: _Row | None = None
         for page_no, text in enumerate(pages, 1):
             for line_no, raw in enumerate(text.splitlines(), 1):
@@ -500,12 +503,15 @@ class EasybankParser(StatementParser[str]):
                     table.closing = entry
                     return table
                 if CARD_SECTION_RE.match(line) or SUBSECTION_RE.match(line):
+                    card_section = bool(CARD_SECTION_RE.match(line))
                     current = None
                     continue
                 row = TXN_RE.match(line)
                 if row:
                     user_date, book_date, description, digits, sign = row.groups()
-                    current = _Row(user_date, book_date, description, digits, sign)
+                    current = _Row(
+                        user_date, book_date, description, digits, sign, card_section
+                    )
                     table.rows.append(current)
                     continue
                 if ROW_LIKE_RE.search(line):
@@ -528,7 +534,11 @@ class EasybankParser(StatementParser[str]):
     @staticmethod
     def _line(row: _Row) -> StatementLine:
         description = row.description.strip()
-        card_match = CARD_RE.search(description)
+        # Only rows of a card section have a card column, and all of them do;
+        # elsewhere a trailing "Visa" or "Mastercard" is part of the text.
+        card_match = CARD_RE.search(description) if row.card_section else None
+        if row.card_section and card_match is None:
+            raise ParseError(0, "a row in a card section has no card column")
         card = card_match.group(1) if card_match else None
         payee = description[: card_match.start()].strip() if card_match else description
         if re.search(r"[\d.,]$", payee):
