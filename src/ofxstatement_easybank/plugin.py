@@ -480,7 +480,11 @@ class EasybankParser(StatementParser[str]):
                     # may continue below it.
                     inside = True
                     continue
-                if not inside and (TXN_RE.match(line) or TABLE_BALANCE_RE.match(line)):
+                if not inside and (
+                    TXN_RE.match(line)
+                    or TABLE_BALANCE_RE.match(line)
+                    or COLUMN_HEADER_RE.match(line)
+                ):
                     # Rows above the first title: the title is missing, and
                     # these rows would be skipped unnoticed.
                     raise ParseError(
@@ -509,6 +513,14 @@ class EasybankParser(StatementParser[str]):
                         continue
                     table.closing = entry
                     return table
+                if table.opening is None:
+                    # The overview opens with its opening balance row; without
+                    # it, rows of a page whose title was lost could be missed.
+                    raise ParseError(
+                        0,
+                        "the transaction overview does not start with its opening "
+                        f"balance row (Alter Saldo vom) ({where})",
+                    )
                 if CARD_SECTION_RE.match(line) or SUBSECTION_RE.match(line):
                     card_section = bool(CARD_SECTION_RE.match(line))
                     current = None

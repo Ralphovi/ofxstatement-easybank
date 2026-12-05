@@ -234,10 +234,9 @@ def test_table_balances_stand_in_for_missing_header_balances():
     )
 
 
-def test_header_balances_stand_in_for_missing_table_balances():
+def test_overview_must_open_with_its_opening_row():
     pages = replace(BARCLAYS_PAGES, "Alter Saldo vom 21. September 2031 250,00-\n", "")
-    stmt = parse(pages)
-    assert stmt.start_balance == Decimal("-250.00")
+    _fails(pages, "does not start with its opening balance row")
 
 
 # ── Period ─────────────────────────────────────────────────────────────────────
@@ -424,7 +423,7 @@ def test_period_ending_before_it_starts():
 def test_missing_opening_balance():
     pages = replace(BARCLAYS_PAGES, "Alter Saldo: EUR 250,00 -", "")
     pages = replace(pages, "Alter Saldo vom 21. September 2031 250,00-\n", "")
-    _fails(pages, "no opening balance")
+    _fails(pages, "opening balance")
 
 
 def test_missing_closing_balance_row():
@@ -693,6 +692,7 @@ def test_card_section_row_without_card_column():
 
 @pytest.mark.parametrize("pages", [BARCLAYS_PAGES, BAWAG_BARCLAYS_PAGES])
 def test_rows_above_a_missing_overview_title(pages):
+    # The column headers, the opening row or a row before the first title.
     pages = [pages[0], pages[1].replace("Umsatzübersicht\n", "", 1), *pages[2:]]
     _fails(pages, "outside the transaction overview")
 

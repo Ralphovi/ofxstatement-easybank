@@ -42,9 +42,9 @@ A statement whose footer names neither issuer is refused.
   Barclays to BAWAG (the account number did not change).
 - **Balances:** the opening (`Alter Saldo`) and closing (`Neuer Saldo`)
   balance as printed on the first page, checked against the overview's
-  `Alter Saldo vom` / `Neuer Saldo am` rows. If one of the two places lacks a
-  balance (its label is absent, not unreadable), the other is used; the
-  overview's closing row is always required, as it ends the overview. A trailing `-` is an amount owed,
+  `Alter Saldo vom` / `Neuer Saldo am` rows. The overview's rows are always
+  required (it opens with `Alter Saldo vom` and ends with `Neuer Saldo am`);
+  a header balance whose label is absent (not unreadable) is taken from them. A trailing `-` is an amount owed,
   so a balance owed and a purchase are negative, a repayment positive.
   `LEDGERBAL` carries the closing balance as of the period's last day.
 - **Period:** `DTSTART`/`DTEND` are the statement's `Abrechnungszeitraum`, not
@@ -124,9 +124,10 @@ guessing, when:
 - the period is missing, cannot be read, is invalid, or ends before it starts;
 - an opening or closing balance is missing, cannot be read, is not in EUR, or
   the header and the overview disagree;
-- a transaction or balance row lies above the overview's first title (the
-  title is missing);
-- the overview is missing or has no closing row, its opening row is not dated
+- the overview's column headers, a transaction or a balance row lie above its
+  first title (the title is missing);
+- the overview is missing, does not open with its opening row, or has no
+  closing row, its opening row is not dated
   the day before the period, or its closing row not the period's last day;
 - a line in the overview looks like a row (starts with a date, or ends with a
   signed amount) but cannot be read, its amount column is broken (the
