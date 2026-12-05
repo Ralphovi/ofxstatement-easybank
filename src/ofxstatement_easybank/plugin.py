@@ -480,6 +480,13 @@ class EasybankParser(StatementParser[str]):
                     # may continue below it.
                     inside = True
                     continue
+                if not inside and (TXN_RE.match(line) or TABLE_BALANCE_RE.match(line)):
+                    # Rows above the first title: the title is missing, and
+                    # these rows would be skipped unnoticed.
+                    raise ParseError(
+                        0,
+                        f"a transaction row outside the transaction overview ({where})",
+                    )
                 if not inside or not line:
                     continue
                 if PAGE_FOOTER_RE.match(line):

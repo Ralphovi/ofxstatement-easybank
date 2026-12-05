@@ -124,6 +124,8 @@ guessing, when:
 - the period is missing, cannot be read, is invalid, or ends before it starts;
 - an opening or closing balance is missing, cannot be read, is not in EUR, or
   the header and the overview disagree;
+- a transaction or balance row lies above the overview's first title (the
+  title is missing);
 - the overview is missing or has no closing row, its opening row is not dated
   the day before the period, or its closing row not the period's last day;
 - a line in the overview looks like a row (starts with a date, or ends with a

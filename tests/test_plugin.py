@@ -589,7 +589,12 @@ def test_second_opening_balance_row():
 
 
 def test_missing_overview():
-    pages = [p.replace("Umsatzübersicht", "Übersicht") for p in BARCLAYS_PAGES]
+    footer = BARCLAYS_PAGES[1].split("Seite 2 von 3")[1]
+    pages = [
+        BARCLAYS_PAGES[0],
+        "Zinssätze\nSeite 2 von 3" + footer,
+        *BARCLAYS_PAGES[2:],
+    ]
     _fails(pages, "no transaction overview")
 
 
@@ -684,6 +689,12 @@ def test_card_column_is_read_only_in_card_sections():
 def test_card_section_row_without_card_column():
     pages = replace(BARCLAYS_PAGES, "BERLIN DEU Mastercard 45,90-", "BERLIN DEU 45,90-")
     _fails(pages, "no card column")
+
+
+@pytest.mark.parametrize("pages", [BARCLAYS_PAGES, BAWAG_BARCLAYS_PAGES])
+def test_rows_above_a_missing_overview_title(pages):
+    pages = [pages[0], pages[1].replace("Umsatzübersicht\n", "", 1), *pages[2:]]
+    _fails(pages, "outside the transaction overview")
 
 
 def test_text_extraction_failure():
