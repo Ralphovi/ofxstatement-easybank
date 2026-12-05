@@ -697,6 +697,26 @@ def test_rows_above_a_missing_overview_title(pages):
     _fails(pages, "outside the transaction overview")
 
 
+def test_closing_row_without_opening_row():
+    pages = replace(EASYBANK_PAGES, "Alter Saldo vom 21. April 2032 75,25-\n", "")
+    pages = replace(pages, "08.05.2032 08.05.2032 Per Lastschrift", "Per Lastschrift")
+    pages = replace(pages, "Per Lastschrift dankend erhalten 75,25+\n", "")
+    pages = replace(pages, "M000000000000003\nDE00ZZZ00000000003\n", "")
+    _fails(pages, "does not start with its opening balance row")
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "01.10.2031 02.10.2031 EXAMPLE SHOP BERLIN DEU Mastercard 13,37-",
+        "Neuer Saldo am 21. Oktober 2031 1.181,40-",
+    ],
+)
+def test_rows_after_the_closing_row(after):
+    pages = replace(BARCLAYS_PAGES, "Zinssätze\n", f"{after}\nZinssätze\n")
+    _fails(pages, "after the overview's closing balance")
+
+
 def test_text_extraction_failure():
     pdf = _mock_pdf(BARCLAYS_PAGES)
     pdf.pages[1].extract_text.side_effect = ValueError("broken content stream")

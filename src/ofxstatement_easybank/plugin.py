@@ -475,6 +475,15 @@ class EasybankParser(StatementParser[str]):
             for line_no, raw in enumerate(text.splitlines(), 1):
                 line = raw.strip()
                 where = f"page {page_no}, line {line_no}"
+                if table.closing is not None:
+                    # After the closing row only one-date rows (the instalment
+                    # offer) may follow; a booked row or a second balance row
+                    # means the overview did not end there.
+                    if TXN_RE.match(line) or TABLE_BALANCE_RE.match(line):
+                        raise ParseError(
+                            0, f"a row after the overview's closing balance ({where})"
+                        )
+                    continue
                 if line == TABLE_TITLE:
                     # Repeated on every page of the overview; a row's details
                     # may continue below it.
@@ -511,8 +520,15 @@ class EasybankParser(StatementParser[str]):
                             )
                         table.opening = entry
                         continue
+                    if table.opening is None:
+                        raise ParseError(
+                            0,
+                            "the transaction overview does not start with its opening "
+                            f"balance row (Alter Saldo vom) ({where})",
+                        )
                     table.closing = entry
-                    return table
+                    current = None
+                    continue
                 if table.opening is None:
                     # The overview opens with its opening balance row; without
                     # it, rows of a page whose title was lost could be missed.
@@ -542,6 +558,8 @@ class EasybankParser(StatementParser[str]):
                         0, f"unexpected text in the transaction overview ({where})"
                     )
                 current.details.append(line)
+        if table.closing is not None:
+            return table
         if not inside:
             raise ParseError(
                 0, "no transaction overview (Umsatzübersicht) in the statement"
