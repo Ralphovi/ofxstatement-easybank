@@ -1,2 +1,151 @@
 # ofxstatement-easybank
-ofxstatement plugin for easybank (formerly Barclays) Mastercard statements
+
+[ofxstatement](https://github.com/kedder/ofxstatement) plugin for **easybank
+(formerly Barclays) credit card** statements. It reads the monthly statement
+PDF ("Kontoauszug zu Ihrer … Kreditkarte") and writes an OFX credit card
+statement.
+
+```
+ofxstatement convert -t easybank statement.pdf statement.ofx
+```
+
+## Supported statements
+
+The statement PDF as issued, read through its text layer (pdfplumber). A
+scanned statement has no text layer and is refused; there is no OCR.
+
+The card business moved from Barclays Bank Ireland PLC to BAWAG AG
+(Niederlassung Deutschland), which later rebranded it easybank. Three
+layouts are known and handled:
+
+| Issuer named in the footer         | Statement title                                   | Account number label     |
+|------------------------------------|---------------------------------------------------|--------------------------|
+| Barclays Bank Ireland PLC          | `Kontoauszug vom …`                               | `Barclays Kontonummer:`  |
+| BAWAG AG Niederlassung Deutschland | `Kontoauszug zu Ihrer Barclays Kreditkarte vom …` | `Kontonummer:`           |
+| BAWAG AG Niederlassung Deutschland | `Kontoauszug zu Ihrer easybank Kreditkarte vom …` | `Kontonummer:`           |
+
+A statement whose footer names neither issuer is refused.
+
+## Output
+
+- **Credit card statement:** `CREDITCARDMSGSRSV1/CCSTMTRS`, written by
+  ofxstatement ≥ 0.9.4 for `account_type = CREDITCARD`.
+- **Card account:** `CCACCTFROM/ACCTID` is the statement's account number
+  (`Kontonummer`), read from the first page. It is the same for every card on
+  the account and across the change of issuer; the card numbers, which appear
+  only on statements with card transactions and are masked, are not used.
+- **Issuer:** the sign-on `<FI>` is `<ORG>easybank</ORG><FID>easybank</FID>`
+  for every layout, so the card keeps one identity across the change from
+  Barclays to BAWAG (the account number did not change).
+- **Balances:** the opening (`Alter Saldo`) and closing (`Neuer Saldo`)
+  balance as printed on the first page, checked against the overview's
+  `Alter Saldo vom` / `Neuer Saldo am` rows. A trailing `-` is an amount owed,
+  so a balance owed and a purchase are negative, a repayment positive.
+  `LEDGERBAL` carries the closing balance as of the period's last day.
+- **Period:** `DTSTART`/`DTEND` are the statement's `Abrechnungszeitraum`, not
+  the first and last line.
+- **Amounts** are read as printed and must have exactly two decimals; nothing
+  is rounded. Use `--exact-amounts` (or `exact_amounts = true`) so the writer
+  never rounds either.
+- **Deterministic:** with `SOURCE_DATE_EPOCH` set, converting the same
+  statement twice gives byte-identical files.
+
+Foreign-currency purchases are booked in EUR; the original amount and the
+exchange rate (`ORIGINAL UMSATZ …`, `WECHSELKURS …`) are kept in the memo.
+
+### Transaction types
+
+| Line                                                                        | `TRNTYPE` |
+|-----------------------------------------------------------------------------|-----------|
+| Card purchase (a card column, debited)                                      | `POS`     |
+| Card refund (a card column, credited)                                       | `CREDIT`  |
+| Repayment by direct debit (`Per Lastschrift …`, `… Lastschrift`, credited)  | `PAYMENT` |
+| Fees (`…jahresbeitrag…`, `…entgelt…`, `…gebühr…`)                           | `FEE`     |
+| Interest (`…zins…`)                                                         | `INT`     |
+| Anything else                                                               | `CREDIT` / `DEBIT` by sign |
+
+## Payee, memo and transaction IDs (memo format 1)
+
+The payee and memo are part of this plugin's output contract: the synthesised
+transaction ID is derived from them, and a consumer that recognises a
+re-converted line by its date, amount and memo relies on them staying the
+same. The format is versioned as `MEMO_FORMAT_VERSION` (currently **1**,
+logged with the plugin version on every conversion); any change to it bumps
+the version and is noted in the CHANGELOG.
+
+A line of the overview is its row (`Belegdatum Buchungsdatum Beschreibung
+[Karte] Betrag±`) plus the detail lines printed below it, each stripped:
+
+- `DTPOSTED`: the booking date (`Buchungs-/Valutadatum`); `DTUSER`: the
+  receipt date (`Belegdatum`).
+- `NAME` (payee): the description, without the card column.
+- `MEMO`: the card column (`Mastercard`, `Mastercard A`, `Visa B A`, …) if the
+  row has one, then the detail lines (original amount, exchange rate, the
+  mandate reference and creditor ID of a repayment), joined with ` | `. A row
+  with neither has no `MEMO`.
+- `FITID`: the first 16 hex digits of the SHA-256 of the UTF-8 string
+  `<Belegdatum>|<Buchungsdatum>|<amount>|<payee>|<memo>`, dates in ISO form
+  (`2031-09-23`), the amount as a signed decimal (`-45.90`, `250.00`) and an
+  empty memo as an empty string. The n-th repetition (n ≥ 1) of an identical
+  line in the same statement appends `|<n>`, so identical purchases on the
+  same day keep distinct IDs.
+
+The card holder named in the overview's card sections is never read.
+
+## Failures
+
+The conversion stops with a `ParseError` naming the reason, instead of
+guessing, when:
+
+- the file is not a PDF, or has no text layer;
+- the footer names no known issuer, or both;
+- the first page has no account number, or two different ones;
+- the period is missing, invalid, or ends before it starts;
+- an opening or closing balance is missing, its sign cannot be read, it is not
+  in EUR, or the header and the overview disagree;
+- the overview is missing, has no closing row, or the closing row is not dated
+  the period's last day;
+- a row starting with a date cannot be read, or the overview holds text that
+  belongs to no row;
+- an amount has other than two decimals (sub-cent values are refused, not
+  rounded);
+- a line is booked outside the period;
+- the lines do not add up: opening balance plus lines differs from the
+  closing balance.
+
+Error messages point to the page and line where they can; they never quote
+the account number, names or merchants from the statement.
+
+## Installation
+
+```
+pip install ofxstatement-easybank
+```
+
+Or from source:
+
+```
+git clone https://github.com/Ralphovi/ofxstatement-easybank
+cd ofxstatement-easybank
+python -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+```
+
+## Development
+
+```
+make          # pytest, mypy, black, ruff
+```
+
+The tests use synthetic statement text only (`tests/fixtures.py`, one
+statement per layout): invented names, numbers, merchants, dates and amounts.
+Never add text from a real statement to the repository.
+
+## License
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See [LICENSE.txt](LICENSE.txt).
+
+Copyright (C) 2026  Eduard Ralph

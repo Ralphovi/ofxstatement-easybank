@@ -1,0 +1,475 @@
+# ofxstatement-easybank - easybank credit card statement plugin for ofxstatement
+# Copyright (C) 2026  Eduard Ralph
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""easybank (formerly Barclays) credit card statement parser for ofxstatement.
+
+Reads the monthly statement PDF ("Kontoauszug zu Ihrer … Kreditkarte") through
+its text layer and writes a credit card statement (``CCSTMTRS``) with the
+issuer in the sign-on ``<FI>``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+
+import pdfplumber
+from ofxstatement.exceptions import ParseError
+from ofxstatement.parser import StatementParser
+from ofxstatement.plugin import Plugin
+from ofxstatement.statement import (
+    CREDIT_CARD_ACCOUNT_TYPE,
+    Statement,
+    StatementLine,
+)
+
+from ofxstatement_easybank import MEMO_FORMAT_VERSION, plugin_version
+
+logger = logging.getLogger(__name__)
+
+# ── Issuer ─────────────────────────────────────────────────────────────────────
+
+#: The card issuer written to the sign-on ``<FI>``. The card business moved
+#: from Barclays Bank Ireland PLC to BAWAG AG (easybank) with the account
+#: number unchanged, so the issuer identity stays the same across both.
+FI_ORG = "easybank"
+FI_ID = "easybank"
+
+#: Legal entities named in the statement footer, with whitespace removed (the
+#: text layer of newer statements drops the spaces between words). A statement
+#: naming none of them is not one this plugin knows how to read.
+ISSUER_MARKERS = {
+    "BarclaysBankIrelandPLC": "Barclays Bank Ireland PLC",
+    "BAWAGAGNiederlassungDeutschland": "BAWAG AG Niederlassung Deutschland",
+}
+
+# ── Patterns ───────────────────────────────────────────────────────────────────
+
+# An amount as printed: German locale, thousands dots, any number of decimals
+# (anything but two is refused when read, never rounded).
+_AMOUNT = r"\d{1,3}(?:\.\d{3})*,\d+"
+
+# "Abrechnungszeitraum: 22.12.2025 - 21.01.2026"
+PERIOD_RE = re.compile(
+    r"Abrechnungszeitraum:\s*(\d{2}\.\d{2}\.\d{4})\s*-\s*(\d{2}\.\d{2}\.\d{4})"
+)
+
+# "Kontonummer: 1234567890", labelled "Barclays Kontonummer:" on older statements
+ACCOUNT_RE = re.compile(r"\bKontonummer:\s*(\d+)\b")
+
+# Header balances: "Alter Saldo: EUR 1.234,56 -" (a trailing "-" is a debit,
+# i.e. an amount owed). The rest of the line must be empty or the sign alone.
+HEADER_BALANCE_RE = re.compile(
+    rf"\b(Alter|Neuer) Saldo:\s*([A-Z]{{3}})\s*({_AMOUNT})([^\n]*)$", re.MULTILINE
+)
+
+# Table balances: "Alter Saldo vom 21. Dezember 2025 1.234,56-",
+# "Neuer Saldo am 21. Januar 2026 123,45-"
+TABLE_BALANCE_RE = re.compile(
+    rf"^(Alter Saldo vom|Neuer Saldo am) (\d{{1,2}})\. (\S+) (\d{{4}}) ({_AMOUNT})(-?)$"
+)
+
+# A transaction row: Belegdatum, Buchungsdatum, description, amount with sign.
+TXN_RE = re.compile(
+    rf"^(\d{{2}}\.\d{{2}}\.\d{{4}}) (\d{{2}}\.\d{{2}}\.\d{{4}}) (.+) ({_AMOUNT})([-+])$"
+)
+
+# Any line that starts like a row; one that is not a TXN_RE row is refused.
+ROW_START_RE = re.compile(r"^\d{2}\.\d{2}\.\d{4}\b")
+
+# The card column at the end of a card transaction's description:
+# "Mastercard", "Mastercard A", "Visa B A".
+CARD_RE = re.compile(r"\s((?:Mastercard|Visa)(?: [A-Z])*)$")
+
+# Lines of the transaction overview that are layout, not transaction details.
+TABLE_TITLE = "Umsatzübersicht"
+COLUMN_HEADER_RE = re.compile(r"^(Beleg- Buchungs-/ Beschreibung|datum Valutadatum$)")
+PAGE_FOOTER_RE = re.compile(r"^Seite \d+ von \d+$")
+# "Hauptkarte/n, <card holder>" and the like; the holder is never read.
+CARD_SECTION_RE = re.compile(r"^\S*karte/n,")
+# "Sonstige Umsätze"
+SUBSECTION_RE = re.compile(r"^\S+ Umsätze$")
+
+GERMAN_MONTHS = {
+    "januar": 1,
+    "februar": 2,
+    "märz": 3,
+    "maerz": 3,
+    "april": 4,
+    "mai": 5,
+    "juni": 6,
+    "juli": 7,
+    "august": 8,
+    "september": 9,
+    "oktober": 10,
+    "november": 11,
+    "dezember": 12,
+}
+
+
+def _amount(digits: str, negative: bool) -> Decimal:
+    """Read a German-locale amount. Anything but exactly two decimals is refused:
+    the OFX writer would round it, and a statement prints whole cents."""
+    decimals = digits.rsplit(",", 1)[1]
+    if len(decimals) != 2:
+        raise ParseError(
+            0,
+            f"amount with {len(decimals)} decimal(s) where cents are expected; "
+            "refusing to round it",
+        )
+    value = Decimal(digits.replace(".", "").replace(",", "."))
+    return -value if negative else value
+
+
+def _date(ddmmyyyy: str) -> datetime:
+    try:
+        return datetime.strptime(ddmmyyyy, "%d.%m.%Y")
+    except ValueError:
+        raise ParseError(0, f"invalid date {ddmmyyyy!r}") from None
+
+
+def _german_date(day: str, month: str, year: str) -> datetime:
+    m = GERMAN_MONTHS.get(month.lower())
+    if m is None:
+        raise ParseError(0, f"unknown month name {month!r}")
+    try:
+        return datetime(int(year), m, int(day))
+    except ValueError:
+        raise ParseError(0, f"invalid date {day}. {month} {year}") from None
+
+
+def _trntype(payee: str, card: str | None, amount: Decimal) -> str:
+    """OFX transaction type of a line."""
+    if card:
+        # A card line is a purchase, or a merchant's refund when credited.
+        return "POS" if amount < 0 else "CREDIT"
+    lower = payee.lower()
+    if "lastschrift" in lower and amount > 0:
+        # "Per Lastschrift dankend erhalten", "Gutschrift Manuelle Lastschrift":
+        # the monthly repayment collected from the reference account.
+        return "PAYMENT"
+    if any(word in lower for word in ("jahresbeitrag", "entgelt", "gebühr")):
+        return "FEE"
+    if "zins" in lower:
+        return "INT"
+    return "CREDIT" if amount > 0 else "DEBIT"
+
+
+def _make_id(line: StatementLine, occurrence: int) -> str:
+    """Stable 16-hex-char transaction ID (see README, memo format 1)."""
+    assert line.date is not None and line.date_user is not None
+    raw = (
+        f"{line.date_user.date().isoformat()}|{line.date.date().isoformat()}|"
+        f"{line.amount}|{line.payee}|{line.memo or ''}"
+    )
+    if occurrence:
+        raw += f"|{occurrence}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class _Row:
+    """A transaction row and its continuation lines, as printed."""
+
+    user_date: str
+    book_date: str
+    description: str
+    digits: str
+    sign: str
+    details: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Table:
+    """The transaction overview ("Umsatzübersicht") of a statement."""
+
+    rows: list[_Row] = field(default_factory=list)
+    opening: tuple[datetime, Decimal] | None = None
+    closing: tuple[datetime, Decimal] | None = None
+
+
+# ── Plugin ─────────────────────────────────────────────────────────────────────
+
+
+class EasybankPlugin(Plugin):
+    """easybank (formerly Barclays) credit card statements (PDF)"""
+
+    def get_parser(self, filename: str) -> EasybankParser:
+        return EasybankParser(filename)
+
+
+class EasybankParser(StatementParser[str]):
+    """Parse an easybank / Barclays credit card statement PDF into OFX."""
+
+    def __init__(self, filename: str) -> None:
+        super().__init__()
+        self.fin = filename
+        self.issuer = ""
+
+    # Required by the base class; parse() is overridden entirely.
+    def split_records(self) -> Iterator[str]:
+        return iter([])
+
+    def parse_record(self, _: str) -> StatementLine | None:
+        return None
+
+    def parse(self) -> Statement:
+        logger.info(
+            "ofxstatement-easybank version %s (memo format %d)",
+            plugin_version(),
+            MEMO_FORMAT_VERSION,
+        )
+        pages = self._read_pages()
+        header = pages[0]
+        everything = "\n".join(pages)
+
+        self.issuer = self._issuer(everything)
+        account_id = self._account_id(header)
+        start_date, end_date = self._period(header)
+        start_balance, end_balance = self._header_balances(header)
+        table = self._table(pages)
+
+        start_balance = self._reconcile_balance("opening", start_balance, table.opening)
+        end_balance = self._reconcile_balance("closing", end_balance, table.closing)
+        if table.closing is not None and table.closing[0] != end_date:
+            raise ParseError(
+                0,
+                "the closing balance's date differs from the end of the statement period",
+            )
+
+        stmt = Statement(
+            account_id=account_id,
+            currency="EUR",
+            account_type=CREDIT_CARD_ACCOUNT_TYPE,
+        )
+        stmt.fi_org = FI_ORG
+        stmt.fi_id = FI_ID
+        stmt.start_date = start_date
+        stmt.end_date = end_date
+        stmt.start_balance = start_balance
+        stmt.end_balance = end_balance
+
+        seen: Counter[tuple] = Counter()
+        for row in table.rows:
+            line = self._line(row)
+            if not (start_date <= line.date <= end_date):  # type: ignore[operator]
+                raise ParseError(
+                    0, "a transaction is booked outside the statement period"
+                )
+            key = (line.date_user, line.date, line.amount, line.payee, line.memo)
+            line.id = _make_id(line, seen[key])
+            seen[key] += 1
+            stmt.lines.append(line)
+
+        total = sum(
+            (sl.amount for sl in stmt.lines if sl.amount is not None), Decimal(0)
+        )
+        if start_balance + total != end_balance:
+            raise ParseError(
+                0,
+                "the transactions do not add up: opening balance plus "
+                f"{len(stmt.lines)} transaction(s) differs from the closing balance "
+                f"by {end_balance - start_balance - total}",
+            )
+
+        self.statement = stmt
+        logger.info(
+            "Done: %d transaction(s), period %s to %s, issuer %s",
+            len(stmt.lines),
+            start_date.date().isoformat(),
+            end_date.date().isoformat(),
+            self.issuer,
+        )
+        return stmt
+
+    # ── Input ──────────────────────────────────────────────────────────────────
+
+    def _read_pages(self) -> list[str]:
+        try:
+            pdf_cm = pdfplumber.open(self.fin)
+        except Exception as exc:
+            raise ParseError(0, f"{self.fin!r} could not be opened as a PDF") from exc
+        with pdf_cm as pdf:
+            pages = [page.extract_text() or "" for page in pdf.pages]
+        logger.info("PDF: %d page(s)", len(pages))
+        if not any(text.strip() for text in pages):
+            raise ParseError(
+                0,
+                f"{self.fin!r} has no text layer (a scanned image?); "
+                "only the statement PDF as issued can be read",
+            )
+        return pages
+
+    # ── Header ─────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _issuer(text: str) -> str:
+        compact = re.sub(r"\s+", "", text)
+        found = [name for marker, name in ISSUER_MARKERS.items() if marker in compact]
+        if len(found) != 1:
+            raise ParseError(
+                0,
+                "not a recognised easybank / Barclays credit card statement: "
+                + (
+                    "no known issuer in the footer"
+                    if not found
+                    else "more than one issuer named in the footer"
+                ),
+            )
+        return found[0]
+
+    @staticmethod
+    def _account_id(header: str) -> str:
+        numbers = set(ACCOUNT_RE.findall(header))
+        if not numbers:
+            raise ParseError(0, "no account number (Kontonummer) on the first page")
+        if len(numbers) > 1:
+            raise ParseError(
+                0, "more than one account number (Kontonummer) on the first page"
+            )
+        return numbers.pop()
+
+    @staticmethod
+    def _period(header: str) -> tuple[datetime, datetime]:
+        periods = set(PERIOD_RE.findall(header))
+        if not periods:
+            raise ParseError(
+                0, "no statement period (Abrechnungszeitraum) on the first page"
+            )
+        if len(periods) > 1:
+            raise ParseError(0, "more than one statement period on the first page")
+        start, end = (_date(d) for d in periods.pop())
+        if start > end:
+            raise ParseError(0, "the statement period ends before it starts")
+        return start, end
+
+    @staticmethod
+    def _header_balances(header: str) -> tuple[Decimal | None, Decimal | None]:
+        found: dict[str, set[Decimal]] = {"Alter": set(), "Neuer": set()}
+        for m in HEADER_BALANCE_RE.finditer(header):
+            label, currency, digits, rest = m.groups()
+            if currency != "EUR":
+                raise ParseError(
+                    0, f"balance in {currency}; only EUR statements are supported"
+                )
+            if rest.strip() not in ("", "-"):
+                raise ParseError(
+                    0, f"cannot read the sign of the '{label} Saldo' balance"
+                )
+            found[label].add(_amount(digits, rest.strip() == "-"))
+        for label, values in found.items():
+            if len(values) > 1:
+                raise ParseError(0, f"'{label} Saldo' appears with different amounts")
+        opening = next(iter(found["Alter"]), None)
+        closing = next(iter(found["Neuer"]), None)
+        return opening, closing
+
+    @staticmethod
+    def _reconcile_balance(
+        which: str, header: Decimal | None, table: tuple[datetime, Decimal] | None
+    ) -> Decimal:
+        if header is None and table is None:
+            raise ParseError(0, f"no {which} balance on the statement")
+        if header is not None and table is not None and header != table[1]:
+            raise ParseError(
+                0,
+                f"the {which} balance in the header differs from the one in the table",
+            )
+        return header if header is not None else table[1]  # type: ignore[index]
+
+    # ── Transaction overview ───────────────────────────────────────────────────
+
+    @staticmethod
+    def _table(pages: list[str]) -> _Table:
+        """Read the transaction overview: from its title to "Neuer Saldo am"."""
+        table = _Table()
+        inside = False
+        current: _Row | None = None
+        for page_no, text in enumerate(pages, 1):
+            for line_no, raw in enumerate(text.splitlines(), 1):
+                line = raw.strip()
+                where = f"page {page_no}, line {line_no}"
+                if line == TABLE_TITLE:
+                    inside = True
+                    current = None
+                    continue
+                if not inside or not line:
+                    continue
+                if PAGE_FOOTER_RE.match(line):
+                    break  # the rest of the page is the footer
+                if COLUMN_HEADER_RE.match(line):
+                    continue
+                bal = TABLE_BALANCE_RE.match(line)
+                if bal:
+                    label, day, month, year, digits, minus = bal.groups()
+                    entry = (
+                        _german_date(day, month, year),
+                        _amount(digits, minus == "-"),
+                    )
+                    if label.startswith("Alter"):
+                        if table.opening is not None or table.rows:
+                            raise ParseError(
+                                0, f"unexpected opening balance row ({where})"
+                            )
+                        table.opening = entry
+                        continue
+                    table.closing = entry
+                    return table
+                if CARD_SECTION_RE.match(line) or SUBSECTION_RE.match(line):
+                    current = None
+                    continue
+                row = TXN_RE.match(line)
+                if row:
+                    user_date, book_date, description, digits, sign = row.groups()
+                    current = _Row(user_date, book_date, description, digits, sign)
+                    table.rows.append(current)
+                    continue
+                if ROW_START_RE.match(line):
+                    raise ParseError(
+                        0, f"a transaction row could not be read ({where})"
+                    )
+                if current is None:
+                    raise ParseError(
+                        0, f"unexpected text in the transaction overview ({where})"
+                    )
+                current.details.append(line)
+        if not inside:
+            raise ParseError(
+                0, "no transaction overview (Umsatzübersicht) in the statement"
+            )
+        raise ParseError(
+            0, "the transaction overview has no closing balance (Neuer Saldo am)"
+        )
+
+    @staticmethod
+    def _line(row: _Row) -> StatementLine:
+        description = row.description.strip()
+        card_match = CARD_RE.search(description)
+        card = card_match.group(1) if card_match else None
+        payee = description[: card_match.start()].strip() if card_match else description
+        amount = _amount(row.digits, row.sign == "-")
+        memo = " | ".join(([card] if card else []) + row.details) or None
+
+        line = StatementLine(date=_date(row.book_date), memo=memo, amount=amount)
+        line.date_user = _date(row.user_date)
+        line.payee = payee
+        line.trntype = _trntype(payee, card, amount)
+        return line
