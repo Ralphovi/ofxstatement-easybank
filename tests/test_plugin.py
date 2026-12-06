@@ -695,6 +695,14 @@ def test_card_column_is_read_only_in_card_sections():
     assert (fee.trntype, fee.payee, fee.memo) == ("FEE", "Jahresbeitrag Visa", None)
 
 
+@pytest.mark.parametrize("payee", ["EXAMPLE SHOP 24", "EXAMPLE SHOP LTD."])
+def test_card_row_payee_may_end_in_digit_or_punctuation(payee):
+    pages = replace(
+        BARCLAYS_PAGES, "EXAMPLE SHOP BERLIN DEU Mastercard", f"{payee} Mastercard"
+    )
+    assert payee in [line.payee for line in parse(pages).lines]
+
+
 def test_card_section_row_without_card_column():
     pages = replace(BARCLAYS_PAGES, "BERLIN DEU Mastercard 45,90-", "BERLIN DEU 45,90-")
     _fails(pages, "no card column")

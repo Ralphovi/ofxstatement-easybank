@@ -591,9 +591,11 @@ class EasybankParser(StatementParser[str]):
             raise ParseError(0, "a row in a card section has no card column")
         card = card_match.group(1) if card_match else None
         payee = description[: card_match.start()].strip() if card_match else description
-        if re.search(r"[\d.,]$", payee):
+        if card_match is None and re.search(r"[\d.,]$", payee):
             # "… 1. 024,50-": a space inside the amount column would leave part
             # of the amount in the description and read the rest as the amount.
+            # In a card section the card column separates the two, so a payee
+            # may end in a digit or punctuation there ("EXAMPLE SHOP 24").
             raise ParseError(0, "a transaction row's amount column could not be read")
         amount = _amount(row.digits, row.sign == "-")
         # NAME holds at most 32 characters; a longer description is cut there
