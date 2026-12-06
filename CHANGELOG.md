@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.1.0]
+## [0.1.0] - 2026-12-06
 
 ### Added
 - Initial plugin: easybank (formerly Barclays) credit card statement PDFs to
